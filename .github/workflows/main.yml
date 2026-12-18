@@ -1,0 +1,99 @@
+name: Build KidSafe APKs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Prepare project
+        run: |
+          set -e
+          # Unpack the newest project zip in the repo root (works even if old zips are still there).
+          if [ ! -f kidsafe/settings.gradle.kts ]; then
+            ls -1 ./*.zip
+            ZIP=$(ls -1 ./*.zip | sort -V | tail -n 1)
+            echo "Using $ZIP"
+            unzip -q -o "$ZIP"
+          fi
+          test -f kidsafe/settings.gradle.kts
+          # Put the right google-services.json into each app.
+          for app in child parent; do
+            for f in ./*.json; do
+              if grep -Eq "\"package_name\"[[:space:]]*:[[:space:]]*\"com\.example\.kidsafe\.$app\"" "$f"; then
+                cp "$f" "kidsafe/$app/google-services.json"
+                break
+              fi
+            done
+            if [ ! -f "kidsafe/$app/google-services.json" ]; then
+              echo "::error::No google-services.json for the $app app (package com.example.kidsafe.$app) in the repo root."
+              exit 1
+            fi
+          done
+
+      - name: Build APKs
+        working-directory: kidsafe
+        run: |
+          set -o pipefail
+          gradle --no-daemon :child:assembleDebug :parent:assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          {
+            echo "### Build errors (copy these and send them)"
+            echo ""
+            grep -E "^e: |What went wrong|Execution failed|error:|Could not |Unresolved|FAILED" build.log | head -n 60 | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Save full build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Collect APKs
+        run: |
+          cp "$(find kidsafe/child/build/outputs/apk/debug -name '*.apk' | head -n 1)" KidSafe-Child.apk
+          cp "$(find kidsafe/parent/build/outputs/apk/debug -name '*.apk' | head -n 1)" KidSafe-Parent.apk
+          ls -l KidSafe-*.apk
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: KidSafe-APKs
+          path: |
+            KidSafe-Child.apk
+            KidSafe-Parent.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: |
+            KidSafe-Child.apk
+            KidSafe-Parent.apk
